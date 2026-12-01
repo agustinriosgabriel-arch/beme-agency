@@ -169,6 +169,7 @@ let selectedGenders = new Set();
 let genderDropdownOpen = false;
 let reviewFilterActive = false;
 let workedFilterActive = false;
+let exclusiveFilterActive = false;
 let currentPhoto = '';
 // La foto se carga en segundo plano (loadTalentPhotos) porque los base64 pesan.
 // Si el usuario abre a editar un talento antes de que su foto llegue, currentPhoto
@@ -995,6 +996,8 @@ let FN_MAP = {
   clearReviewFilter,
   toggleWorkedFilter,
   clearWorkedFilter,
+  toggleExclusiveFilter,
+  clearExclusiveFilter,
   openAuditValoresModal,
   closeAuditValoresModal: () => closeModal('audit-valores-modal'),
   markAllAmbiguousForReview,
@@ -1657,6 +1660,29 @@ function updateWorkedCount() {
   const c = document.getElementById('count-worked');
   if (c) c.textContent = talents.filter(t => workedWithBeme(t)).length;
 }
+function toggleExclusiveFilter() {
+  exclusiveFilterActive = !exclusiveFilterActive;
+  updateExclusiveFilterUI();
+  renderTalents();
+}
+function clearExclusiveFilter() {
+  exclusiveFilterActive = false;
+  updateExclusiveFilterUI();
+  renderTalents();
+}
+function updateExclusiveFilterUI() {
+  const el = document.getElementById('filter-exclusive');
+  const clr = document.getElementById('clear-exclusive');
+  if (el) {
+    el.style.background = exclusiveFilterActive ? 'rgba(148,20,224,0.16)' : 'rgba(148,20,224,0.05)';
+    el.style.borderColor = exclusiveFilterActive ? '#9414E0' : 'rgba(148,20,224,0.3)';
+  }
+  if (clr) clr.style.display = exclusiveFilterActive ? 'inline' : 'none';
+}
+function updateExclusiveCount() {
+  const c = document.getElementById('count-exclusive');
+  if (c) c.textContent = talents.filter(t => t.es_exclusivo).length;
+}
 function updateReviewCount() {
   const c = document.getElementById('count-review');
   if (c) c.textContent = talents.filter(t => t.needs_review).length;
@@ -1862,7 +1888,9 @@ function clearAllFilters() {
   updateReviewFilterUI();
   workedFilterActive = false;
   updateWorkedFilterUI();
-  ['clear-platform','clear-cats','clear-countries','clear-followers','clear-roster','clear-keywords','clear-gender','clear-review','clear-worked'].forEach(id => { var el=document.getElementById(id); if(el) el.style.display='none'; });
+  exclusiveFilterActive = false;
+  updateExclusiveFilterUI();
+  ['clear-platform','clear-cats','clear-countries','clear-followers','clear-roster','clear-keywords','clear-gender','clear-review','clear-worked','clear-exclusive'].forEach(id => { var el=document.getElementById(id); if(el) el.style.display='none'; });
   populateCountryDropdown();
   updateCountryTrigger();
   updateCountryPills();
@@ -1887,6 +1915,7 @@ function getFilteredTalents(opts) {
     if(selectedGenders.size > 0 && !selectedGenders.has(t.genero || 'SIN ASIGNAR')) return false;
     if(reviewFilterActive && !t.needs_review) return false;
     if(workedFilterActive && !workedWithBeme(t)) return false;
+    if(exclusiveFilterActive && !t.es_exclusivo) return false;
     if(selectedCountries.size > 0 && !(t.paises||[]).some(p => selectedCountries.has(p))) return false;
     if(networkFilter === 'tt' && !t.tiktok) return false;
     if(networkFilter === 'ig' && !t.instagram) return false;
@@ -2181,6 +2210,7 @@ function updatePlatformCounts() {
   document.getElementById('count-yt').textContent = talents.filter(t=>t.youtube).length;
   updateReviewCount();
   updateWorkedCount();
+  updateExclusiveCount();
 }
 
 // ===================== CUSTOM CATEGORIES =====================
