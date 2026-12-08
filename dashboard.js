@@ -3006,72 +3006,249 @@ async function saveTalent() {
   updatePlatformCounts();
 }
 
-function deleteTalent() {
-  if(!editingId) return;
-  if(!confirm('¿Eliminar este talento? Se puede deshacer.')) return;
-  const idToDel = editingId;
-  const talentCopy = JSON.parse(JSON.stringify(talents.find(t => t.id === idToDel)));
-  if(!talentCopy) return;
-  // Save roster links before removing
-  const rosterLinks = [];
-  rosters.forEach(r => { if(r.talentIds.includes(idToDel)) rosterLinks.push({rosterId: r.id, talentId: idToDel}); });
+// ── Borrado de talentos ─────────────────────────────────────
+// El talento se saca de la pantalla recién cuando la base confirma el borrado.
+// Antes era al revés: se quitaba de la lista y después se mandaba el DELETE. Si
+// la base lo rechazaba, el talento "se borraba" y volvía a aparecer al recargar.
+// Y lo rechazaba seguido: prospeccion_contactos, presupuesto_items,
+// pedido_cliente_items y pagos_talento apuntan a talentos con una FK sin
+// ON DELETE, así que ningún talento usado en una prospección, un presupuesto o
+// un pedido de cliente se podía borrar (4 de cada 10 de la base).
+//
+// Antes de borrar se mira dónde está usado el talento:
+//  · BLANDAS → se desvinculan y se borra. La fila conserva su propio nombre
+//              (nombre / talento_nombre), solo pierde el vínculo. Deshacer las
+//              vuelve a vincular.
+//  · DURAS   → no se borra. campana_talentos tiene ON DELETE CASCADE hacia
+//              contenidos, pagos, comisiones y facturas: borrar al talento se
+//              llevaría todo eso y Deshacer no lo recupera.
+const TALENT_REFS_BLANDAS = [
+  { table: 'prospeccion_contactos', col: 'talento_id', grp: 'prospeccion_id', uno: 'prospección',       varios: 'prospecciones' },
+  { table: 'presupuesto_items',     col: 'talento_id', grp: 'presupuesto_id', uno: 'presupuesto',       varios: 'presupuestos' },
+  { table: 'pedido_cliente_items',  col: 'talento_id', grp: 'pedido_id',      uno: 'pedido de cliente', varios: 'pedidos de cliente' }
+];
+const TALENT_REFS_DURAS = [
+  { table: 'campana_talentos', col: 'talent_id', grp: 'campana_id', uno: 'campaña',         varios: 'campañas' },
+  { table: 'pagos_talento',    col: 'talent_id', grp: null,         uno: 'pago registrado', varios: 'pagos registrados' }
+];
 
-  // Store undo
-  _lastUndo = {type: 'delete-talent', talent: talentCopy, rosterLinks: rosterLinks};
-
-  // Mark as recently deleted to prevent realtime re-insert
-  _recentlyDeleted.add(idToDel);
-  setTimeout(function() { _recentlyDeleted.delete(idToDel); }, 30000);
-
-  // Delete locally
-  talents = talents.filter(t => t.id !== idToDel);
-  rosters.forEach(r => { r.talentIds = r.talentIds.filter(id => id !== idToDel); });
-  selectedIds.delete(idToDel);
-  closeModal('talent-modal');
-  updateBottomBar(); renderTalents(); updateStats(); updatePlatformCounts();
-
-  // Delete from Supabase
-  if(sb && currentUser) {
-    sb.from('talentos').delete().eq('id', idToDel).then(({ error }) => {
-      if (error) { console.error('[Beme] Error deleting talent:', error); showToast('Error eliminando de la nube. Recargá la página.', 'error'); }
-      else { console.log('[Beme] Talent', idToDel, 'deleted from Supabase'); }
-    });
-    rosterLinks.forEach(rl => {
-      const r = rosters.find(x => x.id === rl.rosterId);
-      if(r) sb.from('rosters').update({talent_ids: r.talentIds}).eq('id', rl.rosterId);
-    });
+// Filas de `def.table` que apuntan a alguno de los talentos `ids`.
+// Pagina con .range(): PostgREST corta cada respuesta en 1000 filas.
+async function _fetchTalentRefs(def, ids) {
+  const out = [];
+  const ID_CHUNK = 150, PAGE = 1000;
+  const cols = 'id,' + def.col + (def.grp ? ',' + def.grp : '');
+  for (let i = 0; i < ids.length; i += ID_CHUNK) {
+    const slice = ids.slice(i, i + ID_CHUNK);
+    for (let from = 0; ; from += PAGE) {
+      const { data, error } = await sb.from(def.table).select(cols).in(def.col, slice).order('id').range(from, from + PAGE - 1);
+      if (error) throw error;
+      (data || []).forEach(function(r) { out.push({ id: r.id, tid: r[def.col], grp: def.grp ? r[def.grp] : null }); });
+      if (!data || data.length < PAGE) break;
+    }
   }
-  showUndoToast('Talento "' + talentCopy.nombre + '" eliminado');
+  return out;
 }
 
-function deleteSelectedTalents() {
-  const count = selectedIds.size;
-  if(count === 0) return;
-  if(!confirm('¿Eliminar ' + count + ' talento(s)? Se puede deshacer.')) return;
-  const idsToDelete = [...selectedIds];
-  const talentsCopy = talents.filter(t => selectedIds.has(t.id)).map(t => JSON.parse(JSON.stringify(t)));
-  // Save roster links
-  const rosterLinks = [];
-  rosters.forEach(r => { idsToDelete.forEach(id => { if(r.talentIds.includes(id)) rosterLinks.push({rosterId:r.id, talentId:id}); }); });
-
-  _lastUndo = {type: 'delete-talents', talents: talentsCopy, rosterLinks: rosterLinks};
-
-  // Mark as recently deleted to prevent realtime re-insert
-  idsToDelete.forEach(id => { _recentlyDeleted.add(id); setTimeout(function() { _recentlyDeleted.delete(id); }, 30000); });
-
-  talents = talents.filter(t => !selectedIds.has(t.id));
-  rosters.forEach(r => { r.talentIds = r.talentIds.filter(id => !selectedIds.has(id)); });
-  selectedIds.clear();
-  updateBottomBar(); renderTalents(); updateStats(); updatePlatformCounts();
-
-  if(sb && currentUser) {
-    sb.from('talentos').delete().in('id', idsToDelete).then(({ error }) => {
-      if (error) { console.error('[Beme] Error deleting talents:', error); showToast('Error eliminando de la nube. Recargá la página.', 'error'); }
-      else { console.log('[Beme] Deleted', idsToDelete.length, 'talents from Supabase'); }
+// Para cada talento: qué lo bloquea (duras), dónde figura (blandas) y qué filas
+// hay que desvincular (links). Tira si alguna consulta falla: sin saber dónde
+// está usado no se borra a ciegas.
+async function _talentDeletePlan(ids) {
+  const plan = {};
+  ids.forEach(function(id) { plan[id] = { duras: [], blandas: [], links: [] }; });
+  const defs = TALENT_REFS_DURAS.map(function(d) { return { d: d, dura: true }; })
+    .concat(TALENT_REFS_BLANDAS.map(function(d) { return { d: d, dura: false }; }));
+  const results = await Promise.all(defs.map(function(x) { return _fetchTalentRefs(x.d, ids); }));
+  defs.forEach(function(x, k) {
+    const grupos = {};
+    results[k].forEach(function(r) {
+      if (!plan[r.tid]) return;
+      (grupos[r.tid] = grupos[r.tid] || new Set()).add(r.grp == null ? 'fila-' + r.id : r.grp);
+      if (!x.dura) plan[r.tid].links.push({ table: x.d.table, col: x.d.col, id: r.id, tid: r.tid });
     });
-    const _rids=[...new Set(rosterLinks.map(rl=>rl.rosterId))]; _rids.forEach(rid=>{const r=rosters.find(x=>x.id===rid);if(r)sb.from('rosters').update({talent_ids:r.talentIds}).eq('id',rid);});
+    Object.keys(grupos).forEach(function(tid) {
+      const n = grupos[tid].size;
+      plan[tid][x.dura ? 'duras' : 'blandas'].push(n + ' ' + (n === 1 ? x.d.uno : x.d.varios));
+    });
+  });
+  return plan;
+}
+
+// Pone (tid) o saca (null) el vínculo al talento en las filas de `links`.
+// Devuelve los links que efectivamente quedaron escritos.
+async function _setTalentRefs(links, vincular) {
+  const hechos = [];
+  const grupos = {};
+  links.forEach(function(l) {
+    const k = l.table + '|' + (vincular ? l.tid : '');
+    (grupos[k] = grupos[k] || []).push(l);
+  });
+  for (const k of Object.keys(grupos)) {
+    const g = grupos[k];
+    for (let i = 0; i < g.length; i += 200) {
+      const chunk = g.slice(i, i + 200);
+      const patch = {}; patch[chunk[0].col] = vincular ? chunk[0].tid : null;
+      const { error } = await sb.from(chunk[0].table).update(patch).in('id', chunk.map(function(l) { return l.id; }));
+      if (error) { console.error('[Beme] Error ' + (vincular ? 'vinculando' : 'desvinculando') + ' ' + chunk[0].table + ':', error); return { hechos: hechos, error: error }; }
+      chunk.forEach(function(l) { hechos.push(l); });
+    }
   }
-  showUndoToast(count + ' talento' + (count!==1?'s':'') + ' eliminado' + (count!==1?'s':''));
+  return { hechos: hechos, error: null };
+}
+
+// Borra y devuelve los ids que la base borró de verdad. El .select() es lo que
+// lo confirma: un DELETE frenado por RLS responde sin error y con 0 filas.
+async function _deleteTalentsInDb(ids) {
+  const deleted = [], errors = [];
+  for (let i = 0; i < ids.length; i += 100) {
+    const chunk = ids.slice(i, i + 100);
+    const res = await sb.from('talentos').delete().in('id', chunk).select('id');
+    if (!res.error) { (res.data || []).forEach(function(r) { deleted.push(r.id); }); continue; }
+    if (chunk.length === 1) { errors.push({ id: chunk[0], error: res.error }); continue; }
+    // Un solo talento rechazado voltea el lote entero: se reintenta de a uno.
+    for (const id of chunk) {
+      const r1 = await sb.from('talentos').delete().eq('id', id).select('id');
+      if (r1.error) errors.push({ id: id, error: r1.error });
+      else (r1.data || []).forEach(function(r) { deleted.push(r.id); });
+    }
+  }
+  return { deleted: deleted, errors: errors };
+}
+
+function _listaY(arr) {
+  if (arr.length <= 1) return arr.join('');
+  return arr.slice(0, -1).join(', ') + ' y ' + arr[arr.length - 1];
+}
+function _nombresCortos(list, max) {
+  const n = list.slice(0, max).map(function(t) { return t.nombre || ('#' + t.id); });
+  return n.join(', ') + (list.length > max ? ' y ' + (list.length - max) + ' más' : '');
+}
+
+let _deletingTalents = false;
+
+// Confirma con el usuario, borra en la base y recién entonces actualiza la
+// pantalla. Devuelve los ids borrados.
+async function _confirmAndDeleteTalents(list) {
+  if (_deletingTalents || !list.length) return [];
+  if (!sb || !currentUser) { showToast('No hay sesión activa: no se eliminó nada. Recargá la página.', 'error', 7000); return []; }
+  _deletingTalents = true;
+  try {
+    let plan;
+    try { plan = await _talentDeletePlan(list.map(function(t) { return t.id; })); }
+    catch (e) {
+      console.error('[Beme] Error verificando dónde está usado el talento:', e);
+      showToast('No se pudo verificar dónde está usado el talento. No se eliminó nada.', 'error', 7000);
+      return [];
+    }
+    const bloqueados = list.filter(function(t) { return plan[t.id].duras.length; });
+    const borrables  = list.filter(function(t) { return !plan[t.id].duras.length; });
+    const vinculados = borrables.filter(function(t) { return plan[t.id].blandas.length; });
+    const uno = list.length === 1;
+    const AVISO_DURAS = 'Borrarlo se llevaría también los contenidos, pagos y facturas de esas campañas, y eso no se puede deshacer.\n\nPara eliminarlo, primero hay que quitarlo de las campañas.';
+
+    if (!borrables.length) {
+      alert(uno
+        ? 'No se puede eliminar a "' + list[0].nombre + '".\n\nTiene ' + _listaY(plan[list[0].id].duras) + '. ' + AVISO_DURAS
+        : 'No se puede eliminar ninguno de los ' + list.length + ' talentos seleccionados: todos tienen campañas o pagos registrados.\n\nBorrarlos se llevaría también los contenidos, pagos y facturas de esas campañas.');
+      return [];
+    }
+
+    let msg;
+    if (uno) {
+      msg = '¿Eliminar a "' + list[0].nombre + '"?';
+      if (vinculados.length) msg += '\n\nEstá en ' + _listaY(plan[list[0].id].blandas) + '. Ahí va a seguir figurando con su nombre, pero sin vínculo con la base de talentos.';
+      msg += '\n\nSe puede deshacer.';
+    } else {
+      msg = '¿Eliminar ' + borrables.length + ' talento' + (borrables.length !== 1 ? 's' : '') + '? Se puede deshacer.';
+      if (vinculados.length) msg += '\n\n• ' + vinculados.length + (vinculados.length !== 1 ? ' están' : ' está') + ' en prospecciones, presupuestos o pedidos de cliente: ahí ' + (vinculados.length !== 1 ? 'siguen' : 'sigue') + ' figurando con su nombre, sin vínculo con la base.';
+      if (bloqueados.length) msg += '\n\n• ' + bloqueados.length + ' NO se ' + (bloqueados.length !== 1 ? 'van' : 'va') + ' a eliminar porque ' + (bloqueados.length !== 1 ? 'tienen' : 'tiene') + ' campañas o pagos registrados: ' + _nombresCortos(bloqueados, 6) + '.';
+    }
+    if (!confirm(msg)) return [];
+
+    const copias = {};
+    borrables.forEach(function(t) { copias[t.id] = JSON.parse(JSON.stringify(t)); });
+    const links = [];
+    borrables.forEach(function(t) { plan[t.id].links.forEach(function(l) { links.push(l); }); });
+
+    // 1) Desvincular. Si falla a mitad de camino se deja todo como estaba.
+    const unlink = await _setTalentRefs(links, false);
+    if (unlink.error) {
+      await _setTalentRefs(unlink.hechos, true);
+      showToast('No se pudo eliminar: falló al desvincular al talento de sus prospecciones o presupuestos. No se eliminó nada.', 'error', 8000);
+      return [];
+    }
+
+    // 2) Borrar, y quedarse solo con lo que la base confirma.
+    const res = await _deleteTalentsInDb(borrables.map(function(t) { return t.id; }));
+    const delSet = new Set(res.deleted);
+    const noBorrados = borrables.filter(function(t) { return !delSet.has(t.id); });
+    if (noBorrados.length) {
+      // Los que no se borraron recuperan sus vínculos: siguen en la base.
+      await _setTalentRefs(links.filter(function(l) { return !delSet.has(l.tid); }), true);
+      res.errors.forEach(function(x) { console.error('[Beme] Error eliminando talento', x.id, x.error); });
+    }
+
+    // 3) Recién ahora, la pantalla.
+    if (delSet.size) {
+      res.deleted.forEach(function(id) {
+        _recentlyDeleted.add(id);
+        setTimeout(function() { _recentlyDeleted.delete(id); }, 30000);
+      });
+      const rosterLinks = [];
+      rosters.forEach(function(r) { res.deleted.forEach(function(id) { if (r.talentIds.includes(id)) rosterLinks.push({ rosterId: r.id, talentId: id }); }); });
+      talents = talents.filter(function(t) { return !delSet.has(t.id); });
+      rosters.forEach(function(r) { r.talentIds = r.talentIds.filter(function(id) { return !delSet.has(id); }); });
+      res.deleted.forEach(function(id) { selectedIds.delete(id); });
+
+      _lastUndo = {
+        type: 'delete-talents',
+        talents: res.deleted.map(function(id) { return copias[id]; }),
+        rosterLinks: rosterLinks,
+        refLinks: links.filter(function(l) { return delSet.has(l.tid); })
+      };
+
+      // Los rosters que lo tenían se guardan sin él. (Antes este update no se
+      // esperaba ni se encadenaba con .then(), y supabase-js no manda la
+      // consulta hasta ese momento: el roster quedaba con el id colgado.)
+      const rids = [...new Set(rosterLinks.map(function(rl) { return rl.rosterId; }))];
+      for (const rid of rids) {
+        const r = rosters.find(function(x) { return x.id === rid; });
+        if (!r) continue;
+        const { error } = await sb.from('rosters').update({ talent_ids: r.talentIds }).eq('id', rid);
+        if (error) console.error('[Beme] Error actualizando roster', rid, error);
+      }
+
+      updateBottomBar(); renderTalents(); updateStats(); updatePlatformCounts();
+      if (rosterLinks.length) renderRosters();
+      showUndoToast(delSet.size === 1
+        ? 'Talento "' + copias[res.deleted[0]].nombre + '" eliminado'
+        : delSet.size + ' talentos eliminados');
+    }
+
+    if (noBorrados.length) {
+      const e0 = res.errors[0] && res.errors[0].error;
+      const motivo = e0 && e0.code === '23503'
+        ? 'todavía ' + (noBorrados.length !== 1 ? 'están usados' : 'está usado') + ' en otra parte de la app'
+        : (e0 && e0.message ? e0.message : 'la base no confirmó el borrado');
+      alert('No se pudo eliminar ' + (noBorrados.length === 1 ? 'a "' + noBorrados[0].nombre + '"' : noBorrados.length + ' talentos (' + _nombresCortos(noBorrados, 6) + ')') + ': ' + motivo + '.\n\n' + (noBorrados.length !== 1 ? 'Siguen' : 'Sigue') + ' en la base, sin cambios.');
+    }
+    return res.deleted;
+  } finally {
+    _deletingTalents = false;
+  }
+}
+
+async function deleteTalent() {
+  if (!editingId) return;
+  const t = talents.find(function(x) { return x.id === editingId; });
+  if (!t) return;
+  const deleted = await _confirmAndDeleteTalents([t]);
+  if (deleted.length && editingId === t.id) closeModal('talent-modal');
+}
+
+async function deleteSelectedTalents() {
+  if (selectedIds.size === 0) return;
+  await _confirmAndDeleteTalents(talents.filter(function(t) { return selectedIds.has(t.id); }));
 }
 
 // ===================== YOUTUBE + APIFY API =====================
@@ -7145,14 +7322,14 @@ async function removeCountry(name) {
 }
 
 // ===================== TOAST =====================
-function showToast(msg, type='info') {
+function showToast(msg, type='info', ms=3500) {
   const c = document.getElementById('toast-container');
   const t = document.createElement('div');
   t.className = `toast ${type}`;
   const icons = {success:'✓', info:'●', error:'✕'};
   t.innerHTML = `<span style="font-weight:700">${icons[type]||'●'}</span> ${msg}`;
   c.appendChild(t);
-  setTimeout(() => t.remove(), 3500);
+  setTimeout(() => t.remove(), ms);
 }
 
 // ── UNDO SYSTEM ──────────────────────────────────────────────
@@ -7191,51 +7368,41 @@ async function executeUndo() {
   clearTimeout(window._undoTimer);
 
   try {
-    if (action.type === 'delete-talent') {
-      // Remove from recently deleted so realtime doesn't block it
-      _recentlyDeleted.delete(action.talent.id);
-      // Restore talent locally
-      talents.push(action.talent);
-      // Restore in rosters
-      if (action.rosterLinks) {
-        action.rosterLinks.forEach(function(link) {
-          var r = rosters.find(x => x.id === link.rosterId);
-          if (r && !r.talentIds.includes(link.talentId)) r.talentIds.push(link.talentId);
-        });
-      }
-      // Re-insert in Supabase
+    if (action.type === 'delete-talent' || action.type === 'delete-talents') {
+      var restaurar = action.talents || [action.talent];
+      // Remove from recently deleted so realtime doesn't block them
+      restaurar.forEach(function(t) { _recentlyDeleted.delete(t.id); });
+      // Primero la base: si no vuelve ahí, no se muestra como restaurado.
       if (sb && currentUser) {
-        var t = action.talent;
-        await sb.from('talentos').upsert([talentRowForDb(t)], {onConflict:'id'});
-        // Restore roster links
-        if (action.rosterLinks) {
-          for (var rl of action.rosterLinks) {
-            var roster = rosters.find(x => x.id === rl.rosterId);
-            if (roster) {
-              await sb.from('rosters').update({talent_ids: roster.talentIds}).eq('id', rl.rosterId);
-            }
-          }
+        var rows = restaurar.map(talentRowForDb);
+        for (var i = 0; i < rows.length; i += 20) {
+          var up = await sb.from('talentos').upsert(rows.slice(i, i + 20), {onConflict:'id'});
+          if (up.error) throw up.error;
         }
       }
-      showToast('Talento restaurado ✓', 'success');
-    }
-
-    else if (action.type === 'delete-talents') {
-      // Remove from recently deleted so realtime doesn't block them
-      action.talents.forEach(function(t) { _recentlyDeleted.delete(t.id); });
-      // Restore all talents
-      action.talents.forEach(function(t) { talents.push(t); });
-      if (action.rosterLinks) {
-        action.rosterLinks.forEach(function(link) {
-          var r = rosters.find(x => x.id === link.rosterId);
-          if (r && !r.talentIds.includes(link.talentId)) r.talentIds.push(link.talentId);
-        });
-      }
+      restaurar.forEach(function(t) { if (!talents.find(function(x) { return x.id === t.id; })) talents.push(t); });
+      // Restore in rosters
+      var rosterIds = [];
+      (action.rosterLinks || []).forEach(function(link) {
+        var r = rosters.find(x => x.id === link.rosterId);
+        if (r && !r.talentIds.includes(link.talentId)) r.talentIds.push(link.talentId);
+        if (r && rosterIds.indexOf(r.id) < 0) rosterIds.push(r.id);
+      });
+      var pendiente = false;
       if (sb && currentUser) {
-        var rows = action.talents.map(talentRowForDb);
-        await sb.from('talentos').upsert(rows, {onConflict:'id'});
+        for (var rid of rosterIds) {
+          var roster = rosters.find(x => x.id === rid);
+          var ru = await sb.from('rosters').update({talent_ids: roster.talentIds}).eq('id', rid);
+          if (ru.error) { console.error('[Beme] Undo: error restaurando roster', rid, ru.error); pendiente = true; }
+        }
+        // Volver a vincular las prospecciones / presupuestos / pedidos que el borrado desvinculó
+        if (action.refLinks && action.refLinks.length) {
+          var rel = await _setTalentRefs(action.refLinks, true);
+          if (rel.error) pendiente = true;
+        }
       }
-      showToast(action.talents.length + ' talento(s) restaurados ✓', 'success');
+      if (pendiente) showToast('Talento restaurado, pero no se pudieron recuperar todos sus vínculos (rosters, prospecciones o presupuestos).', 'error', 8000);
+      else showToast(restaurar.length === 1 ? 'Talento restaurado ✓' : restaurar.length + ' talentos restaurados ✓', 'success');
     }
 
     else if (action.type === 'delete-roster') {
